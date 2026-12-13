@@ -200,9 +200,7 @@
     if (dom.chatInput) {
       dom.chatInput.value = '';
     }
-    if ('speechSynthesis' in window) {
-      window.speechSynthesis.cancel();
-    }
+    stopChatSpeech();
   }
 
   function logoutUser() {
@@ -1814,14 +1812,60 @@
   // ══════════════════════════════════════════════════════════════
   // AGROBOT AGRONOMIC CHATBOT DRAWER (Voice Input & Output)
   // ══════════════════════════════════════════════════════════════
+  let _ttsSessionId = 0;
+  let _activeTtsAudio = null;
+  let _activeTtsUrl = null;
+  let _cachedSpeechVoices = [];
+
+  function refreshSpeechVoices() {
+    if (!('speechSynthesis' in window)) return [];
+    const list = window.speechSynthesis.getVoices() || [];
+    if (list.length > 0) {
+      _cachedSpeechVoices = list;
+    }
+    return _cachedSpeechVoices;
+  }
+
+  function getChatPlaceholder(lang) {
+    if (lang === 'Hindi') return 'फसल, रोग या उपचार के बारे में पूछें (हिन्दी / English / বাংলা)...';
+    if (lang === 'Bengali') return 'ফসল, রোগ বা প্রতিকার সম্পর্কে জিজ্ঞাসা করুন (বাংলা / English / हिन्दी)...';
+    return 'Ask about crops, diseases, or care (English / हिन्दी / বাংলা)...';
+  }
+
+  function getWelcomeMessage(lang) {
+    if (lang === 'Hindi') {
+      return 'नमस्ते! मैं एग्रोबॉट (AgroBot) हूँ, आपका डिजिटल कृषि विशेषज्ञ। आप अंग्रेज़ी, हिन्दी या बांग्ला में पूछ सकते हैं — मैं हिन्दी में उत्तर दूँगा।';
+    }
+    if (lang === 'Bengali') {
+      return 'নমস্কার! আমি এগ্রোবট (AgroBot), আপনার ডিজিটাল কৃষি বিশেষজ্ঞ। আপনি বাংলা, ইংরেজি বা হিন্দিতে প্রশ্ন করতে পারেন — আমি বাংলায় উত্তর দেব।';
+    }
+    return "Hello! I'm AgroBot, your precision AI agronomist. You can ask in English, Hindi, or Bengali — I'll reply in your selected language.";
+  }
+
   function initChatbot() {
+    if (dom.chatLangSelect) {
+      state.chatLanguage = dom.chatLangSelect.value || state.chatLanguage || 'English';
+      if (dom.chatInput) {
+        dom.chatInput.placeholder = getChatPlaceholder(state.chatLanguage);
+      }
+    }
+
+    if ('speechSynthesis' in window) {
+      refreshSpeechVoices();
+      if (typeof window.speechSynthesis.addEventListener === 'function') {
+        window.speechSynthesis.addEventListener('voiceschanged', refreshSpeechVoices);
+      } else {
+        window.speechSynthesis.onvoiceschanged = refreshSpeechVoices;
+      }
+    }
+
     if (dom.chatFab) {
       dom.chatFab.addEventListener('click', toggleAgroBot);
     }
     if (dom.chatCloseBtn) {
       dom.chatCloseBtn.addEventListener('click', () => {
         if (dom.chatDrawer) dom.chatDrawer.classList.remove('open');
-        if ('speechSynthesis' in window) window.speechSynthesis.cancel();
+        stopChatSpeech();
       });
     }
     if (dom.chatSendBtn) {
@@ -1839,7 +1883,19 @@
     // 1. Language Selection (English, Hindi, Bengali)
     if (dom.chatLangSelect) {
       dom.chatLangSelect.addEventListener('change', () => {
-        state.chatLanguage = dom.chatLangSelect.value;
+        state.chatLanguage = dom.chatLangSelect.value || 'English';
+        stopChatSpeech();
+        if (dom.chatInput) {
+          dom.chatInput.placeholder = getChatPlaceholder(state.chatLanguage);
+        }
+        // If only the initial welcome bubble is shown, update it to the selected language
+        if (dom.chatMessages && state.chatHistory.length === 0 && dom.chatMessages.children.length === 1) {
+          const onlyMsg = dom.chatMessages.firstElementChild;
+          if (onlyMsg && onlyMsg.classList.contains('bot')) {
+            dom.chatMessages.innerHTML = '';
+            appendChatMessage('bot', getWelcomeMessage(state.chatLanguage), state.chatLanguage);
+          }
+        }
         const flag = state.chatLanguage === 'Hindi' ? '🇮🇳 हिन्दी' : state.chatLanguage === 'Bengali' ? '🇧🇩 বাংলা' : '🇬🇧 English';
         showToast(`AgroBot language: ${flag}`);
       });
@@ -1852,8 +1908,8 @@
         dom.chatTtsToggle.classList.toggle('active', state.chatTtsEnabled);
         dom.chatTtsToggle.textContent = state.chatTtsEnabled ? '🔊' : '🔇';
         showToast(state.chatTtsEnabled ? 'Voice output enabled 🔊' : 'Voice output muted 🔇');
-        if (!state.chatTtsEnabled && 'speechSynthesis' in window) {
-          window.speechSynthesis.cancel();
+        if (!state.chatTtsEnabled) {
+          stopChatSpeech();
         }
       });
     }
@@ -1868,8 +1924,10 @@
 
       recognition.onstart = () => {
         isListening = true;
+        stopChatSpeech();
         dom.chatVoiceBtn.classList.add('recording');
-        if (dom.chatInput) dom.chatInput.placeholder = `Listening in ${state.chatLanguage}... Speak now`;
+        const activeLang = (dom.chatLangSelect && dom.chatLangSelect.value) || state.chatLanguage || 'English';
+        if (dom.chatInput) dom.chatInput.placeholder = `Listening (${activeLang})... Speak now`;
       };
 
       recognition.onresult = (e) => {
@@ -1883,20 +1941,22 @@
       recognition.onerror = () => {
         isListening = false;
         dom.chatVoiceBtn.classList.remove('recording');
-        if (dom.chatInput) dom.chatInput.placeholder = "Ask about disease treatments, organic care...";
+        if (dom.chatInput) dom.chatInput.placeholder = getChatPlaceholder(state.chatLanguage);
       };
 
       recognition.onend = () => {
         isListening = false;
         dom.chatVoiceBtn.classList.remove('recording');
-        if (dom.chatInput) dom.chatInput.placeholder = "Ask about disease treatments, organic care...";
+        if (dom.chatInput) dom.chatInput.placeholder = getChatPlaceholder(state.chatLanguage);
       };
 
       dom.chatVoiceBtn.addEventListener('click', () => {
         if (isListening) {
           recognition.stop();
         } else {
-          const lCode = state.chatLanguage === 'Hindi' ? 'hi-IN' : state.chatLanguage === 'Bengali' ? 'bn-IN' : 'en-US';
+          const activeLang = (dom.chatLangSelect && dom.chatLangSelect.value) || state.chatLanguage || 'English';
+          state.chatLanguage = activeLang;
+          const lCode = activeLang === 'Hindi' ? 'hi-IN' : activeLang === 'Bengali' ? 'bn-IN' : 'en-IN';
           recognition.lang = lCode;
           try {
             recognition.start();
@@ -1912,17 +1972,206 @@
     }
   }
 
-  function speakChatMessage(text, lang = 'English') {
-    if (!('speechSynthesis' in window)) return;
-    try {
-      window.speechSynthesis.cancel();
-      const clean = text.replace(/[*#_`>]/g, '').replace(/https?:\/\/\S+/g, '').trim();
-      if (!clean) return;
-      const utt = new SpeechSynthesisUtterance(clean);
-      const lCode = lang === 'Hindi' ? 'hi-IN' : lang === 'Bengali' ? 'bn-IN' : 'en-US';
-      utt.lang = lCode;
+  function stopChatSpeech() {
+    _ttsSessionId += 1;
+    if (_activeTtsAudio) {
+      try {
+        _activeTtsAudio.pause();
+        _activeTtsAudio.src = '';
+      } catch (e) {}
+      _activeTtsAudio = null;
+    }
+    if (_activeTtsUrl) {
+      try { URL.revokeObjectURL(_activeTtsUrl); } catch (e) {}
+      _activeTtsUrl = null;
+    }
+    if ('speechSynthesis' in window) {
+      try { window.speechSynthesis.cancel(); } catch (e) {}
+    }
+  }
+
+  function detectSpeechLangCode(text, fallbackLang = 'English') {
+    if (/[\u0980-\u09FF]/.test(text || '')) return 'bn';
+    if (/[\u0900-\u097F]/.test(text || '')) return 'hi';
+    const l = (fallbackLang || '').toLowerCase();
+    if (l.includes('hindi') || l.startsWith('hi')) return 'hi';
+    if (l.includes('bengali') || l.includes('bangla') || l.startsWith('bn')) return 'bn';
+    return 'en';
+  }
+
+  function cleanTextForSpeech(text) {
+    return (text || '')
+      .replace(/https?:\/\/\S+/g, '')
+      .replace(/[*#_`>~]/g, '')
+      .replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\uFE0F]/gu, '')
+      .replace(/[•▪◦]/g, '. ')
+      .replace(/\n+/g, '. ')
+      .replace(/\s{2,}/g, ' ')
+      .trim();
+  }
+
+  function splitSpeechChunks(text, maxLen = 170) {
+    if (!text) return [];
+    if (text.length <= maxLen) return [text];
+    const parts = text.split(/(?<=[।.!?;])\s+/);
+    const chunks = [];
+    let current = '';
+    for (const part of parts) {
+      const p = part.trim();
+      if (!p) continue;
+      if (p.length > maxLen) {
+        const words = p.split(/\s+/);
+        for (const w of words) {
+          if (!current) {
+            current = w;
+          } else if (current.length + 1 + w.length <= maxLen) {
+            current += ' ' + w;
+          } else {
+            chunks.push(current);
+            current = w;
+          }
+        }
+        continue;
+      }
+      if (!current) {
+        current = p;
+      } else if (current.length + 1 + p.length <= maxLen) {
+        current += ' ' + p;
+      } else {
+        chunks.push(current);
+        current = p;
+      }
+    }
+    if (current) chunks.push(current);
+    return chunks;
+  }
+
+  function pickMatchingVoice(langCode) {
+    const voices = refreshSpeechVoices();
+    if (!voices || voices.length === 0) return null;
+    const prefix = langCode === 'hi' ? 'hi' : langCode === 'bn' ? 'bn' : 'en';
+    const matching = voices.filter(v => (v.lang || '').toLowerCase().startsWith(prefix));
+    if (matching.length === 0) return null;
+
+    if (langCode === 'en') {
+      return (
+        matching.find(v => /en-in/i.test(v.lang) && /natural|google|online/i.test(v.name)) ||
+        matching.find(v => /en-in/i.test(v.lang)) ||
+        matching.find(v => /natural|google/i.test(v.name)) ||
+        matching[0]
+      );
+    }
+    return (
+      matching.find(v => /natural|google|swara|madhur|hemant|kalpana|tanishaa|bashkar/i.test(v.name)) ||
+      matching[0]
+    );
+  }
+
+  function speakViaBrowserSynthesis(chunks, langCode, sessionId) {
+    if (!('speechSynthesis' in window) || sessionId !== _ttsSessionId || !chunks.length) return false;
+    const bcp47 = langCode === 'hi' ? 'hi-IN' : langCode === 'bn' ? 'bn-IN' : 'en-IN';
+    const voice = pickMatchingVoice(langCode);
+    if (!voice && (langCode === 'hi' || langCode === 'bn')) {
+      return false;
+    }
+
+    let idx = 0;
+    const speakNext = () => {
+      if (sessionId !== _ttsSessionId || idx >= chunks.length) return;
+      const utt = new SpeechSynthesisUtterance(chunks[idx]);
+      utt.lang = voice ? voice.lang : bcp47;
+      if (voice) utt.voice = voice;
       utt.rate = 1.0;
+      utt.onend = () => {
+        idx += 1;
+        speakNext();
+      };
+      utt.onerror = () => {
+        if (sessionId === _ttsSessionId && idx === 0) {
+          speakViaBackendTts(chunks, langCode, sessionId, true);
+        }
+      };
       window.speechSynthesis.speak(utt);
+    };
+    speakNext();
+    return true;
+  }
+
+  async function fetchTtsChunkBlob(chunkText, langCode) {
+    const res = await fetch('/api/tts', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: chunkText, lang: langCode })
+    });
+    if (!res.ok) throw new Error(`TTS HTTP ${res.status}`);
+    return await res.blob();
+  }
+
+  async function speakViaBackendTts(chunks, langCode, sessionId, skipFallback = false) {
+    if (!chunks.length || sessionId !== _ttsSessionId) return;
+    let prefetchedPromise = fetchTtsChunkBlob(chunks[0], langCode);
+
+    for (let i = 0; i < chunks.length; i++) {
+      if (sessionId !== _ttsSessionId) return;
+      let blob;
+      try {
+        blob = await prefetchedPromise;
+        if (!blob) throw new Error('Empty TTS audio blob');
+      } catch (err) {
+        if (!skipFallback && i === 0 && sessionId === _ttsSessionId) {
+          speakViaBrowserSynthesis(chunks, langCode, sessionId);
+        }
+        return;
+      }
+      if (sessionId !== _ttsSessionId) return;
+
+      // Prefetch next chunk while current chunk plays for smooth transitions
+      if (i + 1 < chunks.length) {
+        prefetchedPromise = fetchTtsChunkBlob(chunks[i + 1], langCode).catch(() => null);
+      }
+
+      const url = URL.createObjectURL(blob);
+      _activeTtsUrl = url;
+      const audio = new Audio(url);
+      _activeTtsAudio = audio;
+
+      await new Promise((resolve) => {
+        const cleanup = () => {
+          if (_activeTtsAudio === audio) _activeTtsAudio = null;
+          if (_activeTtsUrl === url) _activeTtsUrl = null;
+          try { URL.revokeObjectURL(url); } catch (e) {}
+          resolve();
+        };
+        audio.onended = cleanup;
+        audio.onerror = cleanup;
+        audio.play().catch(cleanup);
+      });
+    }
+  }
+
+  function speakChatMessage(text, lang = 'English') {
+    try {
+      stopChatSpeech();
+      const sessionId = _ttsSessionId;
+      const clean = cleanTextForSpeech(text);
+      if (!clean) return;
+
+      const langCode = detectSpeechLangCode(clean, lang);
+      const chunks = splitSpeechChunks(clean, 170);
+      if (!chunks.length) return;
+
+      // For Hindi & Bengali, always use server-side neural/Google TTS first so Windows/browser
+      // never falls back to reading Hindi/Bengali text in an English voice.
+      if (langCode === 'hi' || langCode === 'bn') {
+        speakViaBackendTts(chunks, langCode, sessionId);
+        return;
+      }
+
+      // For English, use native browser voice when available, else fallback to /api/tts
+      const started = speakViaBrowserSynthesis(chunks, 'en', sessionId);
+      if (!started) {
+        speakViaBackendTts(chunks, 'en', sessionId, true);
+      }
     } catch (e) {
       console.warn('TTS error:', e);
     }
@@ -1932,12 +2181,17 @@
     if (!dom.chatDrawer) return;
     const isOpen = dom.chatDrawer.classList.toggle('open');
     if (isOpen) {
+      const activeLang = (dom.chatLangSelect && dom.chatLangSelect.value) || state.chatLanguage || 'English';
+      state.chatLanguage = activeLang;
       if (dom.chatMessages && dom.chatMessages.children.length === 0) {
-        appendChatMessage('bot', "Hello! I'm AgroBot, your precision AI agronomist. Ask about crop diseases, organic remedies, or scan a leaf photo for a grounded diagnosis.");
+        appendChatMessage('bot', getWelcomeMessage(activeLang), activeLang);
       }
-      if (dom.chatInput) dom.chatInput.focus();
+      if (dom.chatInput) {
+        dom.chatInput.placeholder = getChatPlaceholder(activeLang);
+        dom.chatInput.focus();
+      }
     } else {
-      if ('speechSynthesis' in window) window.speechSynthesis.cancel();
+      stopChatSpeech();
     }
   }
 
@@ -1958,8 +2212,11 @@
     const text = dom.chatInput.value.trim();
     if (!text) return;
 
+    const selectedLang = (dom.chatLangSelect && dom.chatLangSelect.value) || state.chatLanguage || 'English';
+    state.chatLanguage = selectedLang;
+
     dom.chatInput.value = '';
-    appendChatMessage('user', text);
+    appendChatMessage('user', text, selectedLang);
 
     const context = {};
     if (state.activeScanResult) {
@@ -1992,11 +2249,16 @@
       message: text,
       history: state.chatHistory.slice(-6),
       context: context,
-      language: state.chatLanguage || 'English',
+      language: selectedLang,
       user_id: getCurrentUserId()
     };
 
-    const loadingId = appendChatMessage('bot', 'AgroBot is analyzing agronomic knowledge...');
+    const loadingText = selectedLang === 'Hindi'
+      ? 'AgroBot कृषि जानकारी का विश्लेषण कर रहा है...'
+      : selectedLang === 'Bengali'
+        ? 'AgroBot কৃষি তথ্য বিশ্লেষণ করছে...'
+        : 'AgroBot is analyzing agronomic knowledge...';
+    const loadingId = appendChatMessage('bot', loadingText, selectedLang);
 
     try {
       const res = await fetch('/api/chat', {
@@ -2008,27 +2270,29 @@
 
       removeChatMessage(loadingId);
       if (data && data.reply) {
-        appendChatMessage('bot', data.reply);
+        const replyLang = data.language || selectedLang;
+        appendChatMessage('bot', data.reply, replyLang);
         state.chatHistory.push({ role: 'user', content: text });
         state.chatHistory.push({ role: 'assistant', content: data.reply });
         if (state.chatTtsEnabled) {
-          speakChatMessage(data.reply, state.chatLanguage);
+          speakChatMessage(data.reply, replyLang);
         }
       } else {
-        appendChatMessage('bot', "I couldn't process that question right now. Please try again.");
+        appendChatMessage('bot', "I couldn't process that question right now. Please try again.", selectedLang);
       }
     } catch (err) {
       removeChatMessage(loadingId);
-      appendChatMessage('bot', 'Network error connecting to AgroBot.');
+      appendChatMessage('bot', 'Network error connecting to AgroBot.', selectedLang);
     }
   }
 
-  function appendChatMessage(sender, text) {
+  function appendChatMessage(sender, text, msgLang = null) {
     if (!dom.chatMessages) return;
     const id = 'msg-' + Date.now() + '-' + Math.random().toString(36).substr(2, 5);
     const msg = document.createElement('div');
     msg.className = `chat-msg ${sender}`;
     msg.id = id;
+    const resolvedLang = msgLang || state.chatLanguage || 'English';
 
     if (sender === 'bot') {
       msg.innerHTML = `
@@ -2039,7 +2303,7 @@
       `;
       const btnSpeak = msg.querySelector('.btn-bubble-tts');
       if (btnSpeak) {
-        btnSpeak.addEventListener('click', () => speakChatMessage(text, state.chatLanguage));
+        btnSpeak.addEventListener('click', () => speakChatMessage(text, resolvedLang));
       }
     } else {
       msg.innerHTML = escapeHtml(text).replace(/\n/g, '<br/>');

@@ -12,7 +12,7 @@ import sys
 import uuid
 import logging
 from datetime import datetime
-from flask import Flask, request, jsonify
+from flask import Flask, request, jsonify, Response
 from flask_cors import CORS
 
 # Suppress repetitive /health heartbeat log lines in Werkzeug console
@@ -702,7 +702,11 @@ def chat():
     # Only ground on historical latest record if user explicitly asks about their saved plant/leaf/history
     pred = context.get("prediction")
     msg_low = message.lower()
-    asks_saved_plant = any(w in msg_low for w in ["my plant", "my leaf", "my saved", "my crop", "journal", "timeline", "check-in", "checkin", "history", "previous scan", "meri fasal"])
+    asks_saved_plant = any(w in msg_low for w in [
+        "my plant", "my leaf", "my saved", "my crop", "journal", "timeline",
+        "check-in", "checkin", "history", "previous scan", "meri fasal",
+        "मेरा पौधा", "मेरी फसल", "मेरा रिकॉर्ड", "আমার গাছ", "আমার ফসল", "আমার রেকর্ড"
+    ])
     if not pred and user_records and asks_saved_plant:
         latest_rec = user_records[0]
         context["is_historical"] = True
@@ -733,15 +737,9 @@ def chat():
     language = data.get("language", "English")
 
     try:
-        import importlib
-        from . import chatbot
-        importlib.reload(chatbot)
-        generate_chat_response = chatbot.generate_chat_response
+        from .chatbot import generate_chat_response
     except (ImportError, ValueError):
-        import importlib
-        import chatbot
-        importlib.reload(chatbot)
-        generate_chat_response = chatbot.generate_chat_response
+        from chatbot import generate_chat_response
 
     result = generate_chat_response(message, scan_context=context, history=history, language=language)
     return jsonify({
@@ -749,12 +747,116 @@ def chat():
         "reply": result["reply"],
         "grounded": result["grounded"],
         "model_used": result["model_used"],
-        "language": language,
+        "language": result.get("language", language),
+        "detected_input_language": result.get("detected_input_language", "English"),
         "used_mongo_history": bool(user_records),
         "is_historical": context.get("is_historical", False),
         "mongo_records_count": len(user_records),
         "latest_crop": user_records[0].get("plant_name") if user_records else None
     })
+
+
+def _split_tts_chunks(text, max_len=175):
+    """Splits text into <= max_len chunks along sentence/punctuation/space boundaries."""
+    import re
+    clean = re.sub(r"\s+", " ", (text or "")).strip()
+    if not clean:
+        return []
+    if len(clean) <= max_len:
+        return [clean]
+
+    sentences = re.split(r"(?<=[।.!?;\n])\s+", clean)
+    chunks = []
+    current = ""
+    for sent in sentences:
+        sent = sent.strip()
+        if not sent:
+            continue
+        if len(sent) > max_len:
+            words = sent.split(" ")
+            for w in words:
+                if not current:
+                    current = w
+                elif len(current) + 1 + len(w) <= max_len:
+                    current += " " + w
+                else:
+                    chunks.append(current)
+                    current = w
+            continue
+        if not current:
+            current = sent
+        elif len(current) + 1 + len(sent) <= max_len:
+            current += " " + sent
+        else:
+            chunks.append(current)
+            current = sent
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+@app.route("/api/tts", methods=["GET", "POST"])
+def text_to_speech():
+    """
+    GET/POST /api/tts
+    Synthesizes natural speech (audio/mpeg) in English ('en'), Hindi ('hi'), or Bengali ('bn'),
+    auto-detecting Devanagari/Bengali script so Hindi/Bengali answers always speak in the right language.
+    """
+    import re
+    import requests as http_requests
+
+    if request.method == "POST":
+        data = request.get_json(silent=True) or {}
+        text = (data.get("text") or "").strip()
+        lang_raw = (data.get("lang") or data.get("language") or "").strip().lower()
+    else:
+        text = (request.args.get("text") or "").strip()
+        lang_raw = (request.args.get("lang") or request.args.get("language") or "").strip().lower()
+
+    if not text:
+        return jsonify({"error": "Text is required"}), 400
+
+    # Script auto-detection overrides mismatched language parameter
+    if re.search(r"[\u0980-\u09FF]", text):
+        tl = "bn"
+    elif re.search(r"[\u0900-\u097F]", text):
+        tl = "hi"
+    elif lang_raw in ("hindi", "hi", "hi-in") or lang_raw.startswith("hi"):
+        tl = "hi"
+    elif lang_raw in ("bengali", "bangla", "bn", "bn-in", "bn-bd") or lang_raw.startswith("bn"):
+        tl = "bn"
+    else:
+        tl = "en"
+
+    chunks = _split_tts_chunks(text, max_len=175)
+    if not chunks:
+        return jsonify({"error": "Empty text after cleaning"}), 400
+
+    audio_parts = []
+    try:
+        for chunk in chunks[:15]:
+            resp = http_requests.get(
+                "https://translate.google.com/translate_tts",
+                params={"ie": "UTF-8", "client": "tw-ob", "tl": tl, "q": chunk},
+                headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
+                timeout=8,
+            )
+            if resp.status_code == 200 and resp.content:
+                audio_parts.append(resp.content)
+            else:
+                return jsonify({"error": f"Upstream TTS returned {resp.status_code}"}), 502
+    except Exception as exc:
+        return jsonify({"error": f"TTS upstream failed: {exc}"}), 502
+
+    audio_bytes = b"".join(audio_parts)
+    if not audio_bytes:
+        return jsonify({"error": "No audio generated"}), 502
+
+    return Response(
+        audio_bytes,
+        mimetype="audio/mpeg",
+        headers={"Cache-Control": "no-store"}
+    )
 
 
 # ── Diagnostics & Predictions ────────────────────────────────────────────────

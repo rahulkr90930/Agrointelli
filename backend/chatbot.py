@@ -50,7 +50,7 @@ GEMINI_MODELS_CASCADE = ["gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-3.
 if IS_VALID_GEMINI_KEY:
     try:
         import google.generativeai as genai
-        genai.configure(api_key=GEMINI_API_KEY)
+        genai.configure(api_key=GEMINI_API_KEY, transport="rest")
         _gemini_client = genai
         _active_gemini_model = "gemini-3.5-flash"
         print(f"🌿 AgroIntelli Chatbot initialized with Google Gemini API ({_active_gemini_model}).")
@@ -101,6 +101,84 @@ FAST_GEN_CONFIG = {
     "temperature": 0.25,
 }
 
+SUPPORTED_LANGUAGES = ("English", "Hindi", "Bengali")
+
+
+def normalize_language(language):
+    """Normalizes incoming language names/codes into 'English', 'Hindi', or 'Bengali'."""
+    if not language:
+        return "English"
+    low = str(language).strip().lower()
+    if low in ("hindi", "hi", "hi-in", "हिन्दी", "हिंदी") or low.startswith("hi-") or low.startswith("hi_"):
+        return "Hindi"
+    if low in ("bengali", "bangla", "bn", "bn-in", "bn-bd", "বাংলা") or low.startswith("bn-") or low.startswith("bn_"):
+        return "Bengali"
+    if low in ("english", "en", "en-us", "en-in", "en-gb") or low.startswith("en-") or low.startswith("en_"):
+        return "English"
+    return "English"
+
+
+def detect_input_language(text):
+    """Auto-detects whether user text/voice query is English, Hindi (Devanagari/Hinglish), or Bengali (script/Banglish)."""
+    if not text:
+        return "English"
+    if re.search(r'[\u0980-\u09FF]', text):
+        return "Bengali"
+    if re.search(r'[\u0900-\u097F]', text):
+        return "Hindi"
+
+    low = f" {text.lower()} "
+    banglish_markers = [
+        " kivabe ", " kibhabe ", " kemne ", " keno ", " kothay ", " kokhon ", " kemon ",
+        " korbo ", " korun ", " kori ", " lagabo ", " lagate ", " chash ", " chas ",
+        " gach ", " gachh ", " gacher ", " gachher ", " pata ", " foshol ", " fosol ",
+        " jol ", " mati ", " oshudh ", " osudh ", " poka ", " brishti ", " holud ",
+        " nomoshkar ", " namoshkar ", " amar ", " amader ", " tometo ", " begun ",
+        " morich ", " peyaj ", " dhan ", " aam ", " kola ", " rog ", " protikar "
+    ]
+    hinglish_markers = [
+        " kaise ", " kaisa ", " kaisi ", " kya ", " kyu ", " kyon ", " kab ",
+        " kahan ", " lagaye ", " lagayen ", " ugaye ", " ugayen ", " paudha ", " podha ",
+        " fasal ", " patti ", " patte ", " patta ", " mitti ", " paani ", " pani ",
+        " bimari ", " bemari ", " dawa ", " dawai ", " upchar ", " ilaj ", " roktham ",
+        " sinchai ", " mausam ", " barish ", " tapman ", " namaste ", " mera ",
+        " meri ", " tamatar ", " aalu ", " aloo ", " gehu ", " gehun ", " mirch ",
+        " khad ", " keeda ", " kida ", " bachav ", " suraksha ", " batao ", " bataiye "
+    ]
+    if any(m in low for m in banglish_markers):
+        return "Bengali"
+    if any(m in low for m in hinglish_markers):
+        return "Hindi"
+    return "English"
+
+
+def _reply_matches_target_language(text, target_lang):
+    """Checks whether generated output script matches the user's selected target language."""
+    if not text:
+        return True
+    devanagari = len(re.findall(r'[\u0900-\u097F]', text))
+    bengali = len(re.findall(r'[\u0980-\u09FF]', text))
+    latin = len(re.findall(r'[a-zA-Z]', text))
+
+    if target_lang == "Hindi":
+        return devanagari >= 8 and devanagari >= (latin * 0.4)
+    if target_lang == "Bengali":
+        return bengali >= 8 and bengali >= (latin * 0.4)
+    # English: should not predominantly be Devanagari or Bengali script
+    return (devanagari + bengali) < 12
+
+
+def _contains_any_term(q_lower, terms):
+    """Matches ASCII terms on word boundaries and non-ASCII Indic terms via substring."""
+    for term in terms:
+        if term.isascii():
+            if re.search(r'\b' + re.escape(term) + r'\b', q_lower):
+                return True
+        else:
+            if term in q_lower:
+                return True
+    return False
+
 
 def _extract_gemini_reply(response):
     """Safely extracts text from Gemini response, including when finish_reason is MAX_TOKENS."""
@@ -131,6 +209,47 @@ CROPS_LIST = [
     "brinjal", "chili", "chilli", "pea", "peas", "bean", "beans",
     "wheat", "rice", "cotton", "coffee", "tea", "sugarcane", "ginger"
 ]
+
+# Multilingual crop aliases (Hindi Devanagari/Hinglish + Bengali/Banglish -> canonical crop)
+MULTILINGUAL_CROP_ALIASES = {
+    "टमाटर": "tomato", "tamatar": "tomato", "টমেটো": "tomato", "tometo": "tomato",
+    "आलू": "potato", "aalu": "potato", "aloo": "potato", "alu": "potato", "আলু": "potato",
+    "मक्का": "corn", "मकई": "corn", "makka": "corn", "bhutta": "corn", "ভুট্টা": "corn", "bhutta": "corn",
+    "सेब": "apple", "seb": "apple", "আপেল": "apple", "apel": "apple",
+    "अंगूर": "grape", "angoor": "grape", "angur": "grape", "আঙুর": "grape", "আঙ্গুর": "grape",
+    "संतरा": "orange", "नारंगी": "orange", "santra": "orange", "कमला": "orange", "কমলা": "orange", "কমলালেবু": "orange", "komola": "orange",
+    "चेरी": "cherry", "চেরি": "cherry",
+    "आड़ू": "peach", "পিচ": "peach",
+    "मिर्च": "pepper", "शिमला मिर्च": "pepper", "mirch": "pepper", "mirchi": "pepper", "মরিচ": "pepper", "লঙ্কা": "pepper", "morich": "pepper", "lonka": "pepper",
+    "स्ट्रॉबेरी": "strawberry", "স্ট্রবেরি": "strawberry",
+    "कद्दू": "squash", "लौकी": "squash", "तुरई": "squash", "kaddu": "squash", "কুমড়ো": "squash", "কুমড়া": "squash", "লাউ": "squash", "kumro": "squash",
+    "सोयाबीन": "soybean", "সয়াবিন": "soybean",
+    "ब्लूबेरी": "blueberry", "ব্লুবেরি": "blueberry",
+    "रास्पबेरी": "raspberry", "রাস্পবেরি": "raspberry",
+    "आम": "mango", "aam": "mango", "আম": "mango",
+    "केला": "banana", "kela": "banana", "কলা": "banana", "kola": "banana",
+    "तरबूज": "watermelon", "tarbooj": "watermelon", "তরমুজ": "watermelon", "tormuj": "watermelon",
+    "खरबूजा": "melon", "বাঙ্গি": "melon",
+    "प्याज": "onion", "pyaz": "onion", "pyaj": "onion", "পেঁয়াজ": "onion", "পেয়াজ": "onion", "peyaj": "onion",
+    "लहसुन": "garlic", "lahsun": "garlic", "রসুন": "garlic", "roshun": "garlic",
+    "गाजर": "carrot", "gajar": "carrot", "গাজর": "carrot",
+    "सलाद पत्ता": "lettuce", "লেটুস": "lettuce",
+    "खीरा": "cucumber", "kheera": "cucumber", "শসা": "cucumber", "shosha": "cucumber",
+    "पत्तागोभी": "cabbage", "गोभी": "cabbage", "pattagobhi": "cabbage", "বাঁধাকপি": "cabbage", "badhakopi": "cabbage",
+    "फूलगोभी": "cauliflower", "phoolgobhi": "cauliflower", "ফুলকপি": "cauliflower", "fulkopi": "cauliflower",
+    "पालक": "spinach", "palak": "spinach", "পালং": "spinach", "পালং শাক": "spinach", "palong": "spinach",
+    "बैंगन": "eggplant", "baingan": "eggplant", "বেগুন": "eggplant", "begun": "eggplant",
+    "मटर": "pea", "matar": "pea", "মটর": "pea", "মটরশুঁটি": "pea",
+    "सेम": "bean", "फली": "bean", "শিম": "bean", "বরবটি": "bean",
+    "गेहूं": "wheat", "गेहूँ": "wheat", "gehu": "wheat", "gehun": "wheat", "গম": "wheat", "gom": "wheat",
+    "धान": "rice", "चावल": "rice", "dhan": "rice", "chawal": "rice", "ধান": "rice", "চাল": "rice",
+    "कपास": "cotton", "kapas": "cotton", "তুলা": "cotton", "tula": "cotton",
+    "कॉफी": "coffee", "কফি": "coffee",
+    "चाय": "tea", "chai": "tea", "চা": "tea", "cha": "tea",
+    "गन्ना": "sugarcane", "ganna": "sugarcane", "আখ": "sugarcane", "aakh": "sugarcane",
+    "अदरक": "ginger", "adrak": "ginger", "আদা": "ginger", "ada": "ginger",
+    "पौधा": "plant", "पेड़": "plant", "गाछ": "plant", "গাছ": "plant",
+}
 
 # Disease keyword lookup map
 DISEASE_KEYWORDS = {
@@ -316,24 +435,35 @@ def is_planting_inquiry(query):
     planting_words = [
         "plant", "planting", "how to plant", "how do i plant", "how to grow",
         "how do i grow", "sow", "sowing", "germination", "seedling", "depth",
-        "spacing", "when to plant", "lagaye", "kaise lagaye", "ugaye", "bone ka tarika",
-        "cultivation", "start growing", "soil prep"
+        "spacing", "when to plant", "lagaye", "kaise lagaye", "ugaye", "kaise ugaye",
+        "bone ka tarika", "cultivation", "start growing", "soil prep",
+        "lagabo", "kivabe lagabo", "chash", "chas", "ropon",
+        "लगाएं", "लगायें", "उगाएं", "उगायें", "बुवाई", "बोने", "खेती", "रोपण", "कैसे उगाएं", "कैसे लगाएं",
+        "চাষ", "লাগাব", "লাগাবো", "রোপণ", "বপন", "কিভাবে চাষ", "কিভাবে লাগাব"
     ]
-    return any(re.search(r'\b' + re.escape(w) + r'\b', q) for w in planting_words)
+    return _contains_any_term(q, planting_words)
 
 
 def is_harvest_inquiry(query):
     """Detects inquiries about harvesting, picking, curing, or storing crops."""
     q = query.lower()
-    harvest_words = ["harvest", "harvesting", "when to pick", "storage", "store", "keeping", "post-harvest curing", "curing tubers", "todna"]
-    return any(re.search(r'\b' + re.escape(w) + r'\b', q) for w in harvest_words)
+    harvest_words = [
+        "harvest", "harvesting", "when to pick", "storage", "store", "keeping",
+        "post-harvest curing", "curing tubers", "todna", "katai", "fasal katna",
+        "कटाई", "तोड़ना", "भंडारण", "संग्रहण", "कब तोड़ें", "कब काटें",
+        "ফসল কাটা", "তোলা", "সংরক্ষণ", "কখন কাটব", "কখন তুলব"
+    ]
+    return _contains_any_term(q, harvest_words)
 
 
 def is_pruning_inquiry(query):
     """Detects inquiries about pruning, suckers, staking, or trellising."""
     q = query.lower()
-    pruning_words = ["prune", "pruning", "stake", "staking", "trellis", "trellising", "sucker", "suckers", "cutting back"]
-    return any(re.search(r'\b' + re.escape(w) + r'\b', q) for w in pruning_words)
+    pruning_words = [
+        "prune", "pruning", "stake", "staking", "trellis", "trellising", "sucker", "suckers", "cutting back",
+        "छंटाई", "कटाई-छंटाई", "काटना", "छাঁটাই", "ডাল ছাঁটা"
+    ]
+    return _contains_any_term(q, pruning_words)
 
 
 def is_disease_or_symptom_inquiry(query):
@@ -343,9 +473,12 @@ def is_disease_or_symptom_inquiry(query):
         "disease", "blight", "rot", "scab", "rust", "spot", "mold", "mildew", "virus",
         "wilt", "sick", "curling", "yellow leaf", "yellowing", "brown spot", "fungus",
         "fungal", "pest", "canker", "scorch", "cure", "treat", "treatment", "spray",
-        "fungicide", "pesticide", "neem", "dawa", "karan", "bimari", "lakshan", "upchar"
+        "fungicide", "pesticide", "neem", "dawa", "dawai", "karan", "bimari", "bemari",
+        "lakshan", "upchar", "ilaj", "keeda", "kida", "rog", "poka", "oshudh", "osudh", "protikar",
+        "रोग", "बीमारी", "लक्षण", "उपचार", "इलाज", "दवा", "दवाई", "छिड़काव", "कीड़ा", "कीट", "फफूंद", "झुलसा", "पीले", "धब्बे", "सड़न",
+        "রোগ", "অসুখ", "লক্ষণ", "চিকিৎসা", "প্রতিকার", "ওষুধ", "স্প্রে", "পোকা", "ছত্রাক", "পচা", "দাগ", "হলুদ", "ঝলসা"
     ]
-    return any(re.search(r'\b' + re.escape(w) + r'\b', q) for w in disease_words)
+    return _contains_any_term(q, disease_words)
 
 
 def is_prevention_inquiry(query):
@@ -354,9 +487,11 @@ def is_prevention_inquiry(query):
     prev_words = [
         "prevent", "prevention", "preventative", "preventive", "prophylaxis",
         "avoid", "how to avoid", "stop disease", "protect", "protection",
-        "kaise bachein", "roktham", "bachav", "suraksha"
+        "kaise bachein", "roktham", "bachav", "suraksha", "bachao", "protirodh",
+        "बचाव", "रोकथाम", "सुरक्षा", "कैसे बचाएं", "कैसे बचें",
+        "প্রতিরোধ", "রক্ষা", "বাঁচাব", "বাঁচানোর", "সুরক্ষা"
     ]
-    return any(re.search(r'\b' + re.escape(w) + r'\b', q) for w in prev_words)
+    return _contains_any_term(q, prev_words)
 
 
 def is_trajectory_inquiry(query):
@@ -364,7 +499,8 @@ def is_trajectory_inquiry(query):
     q = query.lower()
     traj_words = [
         "trajectory", "timeline progression", "progression results", "healing progression",
-        "multi-day", "multiday", "recovery trajectory", "disease trajectory"
+        "multi-day", "multiday", "recovery trajectory", "disease trajectory",
+        "प्रगति", "अग्रগতি", "অগ্রগতি", "রিকভারি"
     ]
     return any(w in q for w in traj_words)
 
@@ -375,9 +511,11 @@ def is_weather_inquiry(query):
     weather_words = [
         "weather", "temperature", "temp", "humidity", "rain", "rainfall",
         "hot", "cold", "forecast", "climate", "mausam", "tapman", "barish",
-        "hawa", "degrees", "celsius"
+        "hawa", "degrees", "celsius", "abhawa", "brishti", "gorom", "thanda",
+        "मौसम", "तापमान", "नमी", "बारिश", "वर्षा", "जलवायु", "हवा",
+        "আবহাওয়া", "তাপমাত্রা", "আর্দ্রতা", "বৃষ্টি", "বৃষ্টিপাত", "জলবায়ু"
     ]
-    return any(re.search(r'\b' + re.escape(w) + r'\b', q) for w in weather_words)
+    return _contains_any_term(q, weather_words)
 
 
 def is_journal_inquiry(query):
@@ -386,26 +524,43 @@ def is_journal_inquiry(query):
     journal_words = [
         "my plant", "my plants", "my journal", "saved plant", "saved plants",
         "tracked crop", "tracked crops", "history", "records", "timeline",
-        "checkin", "check in", "previous scan", "meri fasal", "mera record"
+        "checkin", "check in", "previous scan", "meri fasal", "mera record",
+        "मेरा पौधा", "मेरी फसल", "मेरा रिकॉर्ड", "पिछला स्कैन",
+        "আমার গাছ", "আমার ফসল", "আমার রেকর্ড", "আগের স্ক্যান"
     ]
     return any(w in q for w in journal_words)
 
 
 def is_greeting(query):
-    """Detects simple conversational greetings."""
+    """Detects simple conversational greetings across English, Hindi, and Bengali."""
     q = query.lower().strip()
-    greetings = ["hi", "hello", "hey", "namaste", "hola", "namoshkar", "good morning", "good evening", "who are you", "what is your name"]
-    return any(q == g or q.startswith(g + " ") or q.startswith(g + "!") for g in greetings)
+    greetings = [
+        "hi", "hello", "hey", "namaste", "hola", "namoshkar", "nomoshkar",
+        "good morning", "good evening", "good afternoon", "who are you", "what is your name",
+        "namaskar", "kaise ho", "kemon acho", "kemon achen",
+        "नमस्ते", "नमस्कार", "प्रणाम", "हैलो", "हेलो", "कैसे हो", "आप कौन हैं",
+        "নমস্কার", "হ্যালো", "হাই", "কেমন আছেন", "কেমন আছো", "আপনি কে"
+    ]
+    return any(q == g or q.startswith(g + " ") or q.startswith(g + "!") or q.startswith(g + "?") or q.startswith(g + ",") for g in greetings)
 
 
 def is_gibberish(text):
-    """Detects random keystrokes, keyboard mashing, or unpronounceable non-words."""
+    """Detects random keystrokes, keyboard mashing, or unpronounceable non-words (supports English, Hindi, Bengali)."""
     if not text:
         return True
     t = text.strip().lower()
 
     if t in ["random words", "some random words", "asdfgh", "qwerty", "tbrehh", "blabla", "xyz", "abc"]:
         return True
+
+    # Support Devanagari (Hindi) and Bengali script inputs
+    indic_chars = re.findall(r'[\u0900-\u097F\u0980-\u09FF]', t)
+    if len(indic_chars) >= 2:
+        # Reject only if it is a single character repeated identically many times
+        unique_indic = set(indic_chars)
+        if len(unique_indic) == 1 and len(indic_chars) >= 4:
+            return True
+        return False
 
     words = re.findall(r'[a-zA-Z]+', t)
     if not words:
@@ -419,14 +574,27 @@ def is_gibberish(text):
         'crop', 'water', 'soil', 'weather', 'temp', 'rain', 'temperature', 'humidity', 'wind',
         'good', 'morning', 'night', 'name', 'bot', 'agrobot', 'please', 'thanks', 'thank',
         'tomato', 'potato', 'corn', 'apple', 'grape', 'orange', 'citrus', 'peach', 'cherry',
-        'pepper', 'strawberry', 'squash', 'soybean', 'blueberry', 'raspberry', 'blight',
+        'pepper', 'strawberry', 'squash', 'soybean', 'blueberry', 'raspberry', 'mango', 'banana',
+        'onion', 'garlic', 'carrot', 'cucumber', 'cabbage', 'spinach', 'eggplant', 'brinjal',
+        'wheat', 'rice', 'cotton', 'ginger', 'chili', 'chilli', 'pea', 'bean', 'blight',
         'scab', 'rot', 'rust', 'mildew', 'spot', 'mold', 'virus', 'canker', 'neem', 'fertilizer',
         'compost', 'npk', 'urea', 'pruning', 'drip', 'irrigation', 'greening', 'scorch',
         'healthy', 'bacteria', 'fungus', 'fungal', 'damage', 'sunlight', 'garden', 'farm',
         'prevent', 'prevention', 'preventive', 'avoid', 'protect', 'protection', 'grow', 'growing',
         'sow', 'sowing', 'seed', 'depth', 'spacing', 'harvest', 'harvesting', 'tuber', 'root',
         'trajectory', 'timeline', 'progression', 'recovery', 'worsen', 'healing',
-        'namaste', 'hola', 'namoshkar', 'karan', 'upchar', 'dawa', 'sinchai', 'paani', 'mati'
+        # Hinglish & Banglish conversational/agricultural vocabulary
+        'namaste', 'namaskar', 'hola', 'namoshkar', 'nomoshkar', 'karan', 'upchar', 'ilaj',
+        'dawa', 'dawai', 'oshudh', 'osudh', 'sinchai', 'paani', 'pani', 'jol', 'mati', 'mitti',
+        'kaise', 'kaisa', 'kaisi', 'kya', 'kyu', 'kyon', 'kab', 'kahan', 'kivabe', 'kibhabe',
+        'kemne', 'keno', 'kothay', 'kokhon', 'kemon', 'lagaye', 'lagayen', 'ugaye', 'ugayen',
+        'lagabo', 'korbo', 'korun', 'chash', 'chas', 'kheti', 'tamatar', 'tometo', 'aalu',
+        'aloo', 'alu', 'gehu', 'gehun', 'dhan', 'gom', 'aam', 'kela', 'kola', 'seb', 'apel',
+        'pyaz', 'peyaj', 'mirch', 'morich', 'begun', 'baingan', 'gach', 'gachh', 'paudha',
+        'fasal', 'foshol', 'patti', 'patta', 'patte', 'pata', 'rog', 'bimari', 'bemari',
+        'keeda', 'kida', 'poka', 'khad', 'sar', 'mausam', 'abhawa', 'barish', 'brishti',
+        'tapman', 'pila', 'peela', 'holud', 'batao', 'bataiye', 'bolo', 'bolun', 'mera',
+        'meri', 'amar', 'hai', 'hain', 'ache', 'ropon', 'protikar', 'bachav', 'roktham'
     }
 
     meaningful_count = 0
@@ -449,27 +617,51 @@ def is_gibberish(text):
 
 
 def has_agronomic_intent(query):
-    """Determines if query contains any botanical, agricultural, weather, or conversational relevance."""
+    """Determines if query contains any botanical, agricultural, weather, or conversational relevance (English, Hindi, Bengali)."""
     q = query.lower().strip()
-    if is_greeting(q) or is_weather_inquiry(q) or is_journal_inquiry(q) or is_trajectory_inquiry(q) or is_prevention_inquiry(q):
+    if (
+        is_greeting(q) or is_weather_inquiry(q) or is_journal_inquiry(q)
+        or is_trajectory_inquiry(q) or is_prevention_inquiry(q)
+        or is_planting_inquiry(q) or is_harvest_inquiry(q)
+        or is_pruning_inquiry(q) or is_disease_or_symptom_inquiry(q)
+    ):
         return True
     if any(crop in q for crop in CROPS_LIST):
         return True
+    if any(alias in q for alias in MULTILINGUAL_CROP_ALIASES):
+        return True
     agri_terms = [
-        "leaf", "plant", "crop", "flower", "fruit", "root", "soil", "seed",
+        "leaf", "leaves", "plant", "crop", "flower", "fruit", "root", "soil", "seed",
         "water", "irrigation", "fertilizer", "compost", "spray", "cure", "treat",
         "fungicide", "pesticide", "neem", "blight", "rot", "scab", "rust", "mildew",
-        "spot", "mold", "virus", "symptom", "disease", "harvest", "prun", "grow", "sow", "farm"
+        "spot", "mold", "virus", "symptom", "disease", "harvest", "prun", "grow", "sow", "farm",
+        "scan", "photo", "diagnosis",
+        # Hindi Devanagari & Hinglish
+        "पत्ता", "पत्ते", "पत्ती", "पौधा", "पौधे", "फसल", "फूल", "फल", "जड़", "मिट्टी", "बीज",
+        "पानी", "सिंचाई", "खाद", "उर्वरक", "कीटनाशक", "फफूंदनाशक", "नीम", "खेती", "बगीचा", "स्कैन",
+        "patti", "patta", "patte", "paudha", "fasal", "beej", "mitti", "paani", "pani", "khad", "kheti",
+        # Bengali script & Banglish
+        "পাতা", "গাছ", "ফসল", "ফুল", "ফল", "শিকড়", "মাটি", "বীজ", "জল", "সেচ", "সার", "কীটনাশক",
+        "ছত্রাকনাশক", "নিম", "বাগান", "কৃষি", "চাষ", "স্ক্যান",
+        "pata", "gach", "gachh", "foshol", "fosol", "bij", "mati", "jol", "sar", "chash", "chas"
     ]
-    return any(re.search(r'\b' + re.escape(term) + r'\b', q) for term in agri_terms)
+    return _contains_any_term(q, agri_terms)
 
 
 def extract_plant_name_from_query(query):
-    """Extracts the botanical crop or plant name from freeform user inquiries."""
+    """Extracts the botanical crop or plant name from freeform user inquiries (English, Hindi, Bengali)."""
     if not query:
         return None
     q = query.lower().strip()
-    
+
+    for alias, canonical in MULTILINGUAL_CROP_ALIASES.items():
+        if alias != "plant" and canonical != "plant":
+            if alias.isascii():
+                if re.search(r'\b' + re.escape(alias) + r'\b', q):
+                    return canonical
+            elif alias in q:
+                return canonical
+
     patterns = [
         (r"(?:how (?:do i|to|can i)\s+)?(?:plant|grow|sow|care for|prune|harvest)\s+(?:a|an|the)?\s*([a-z]+(?:\s+[a-z]+)?)", 1),
         (r"(?:plant|grow|sow|care for)\s+(?:a|an|the)?\s*([a-z]+(?:\s+[a-z]+)?)", 1),
@@ -511,18 +703,32 @@ def match_disease_or_crop_from_query(query):
         if (len(name_clean) > 5 and name_clean in q) or (common and len(common) > 5 and common in q):
             return k, v, v.get("crop", k.split("_")[0])
 
-    # 3. Explicit crop mentions
+    # 3. Explicit crop mentions (English + Hindi + Bengali)
+    detected_crop = None
     for crop in CROPS_LIST:
         if re.search(r'\b' + re.escape(crop) + r'\b', q):
-            # Check if user mentioned a disease of this crop
-            for k, v in KNOWLEDGE_STORE.items():
-                if k.startswith(crop):
-                    disease_part = k[len(crop):].replace("_", " ").strip()
-                    tokens = [tok for tok in disease_part.split() if len(tok) > 3]
-                    if tokens and any(tok in q for tok in tokens):
-                        return k, v, crop
-            # No disease mentioned, just crop!
-            return None, None, crop
+            detected_crop = crop
+            break
+    if not detected_crop:
+        for alias, canonical in MULTILINGUAL_CROP_ALIASES.items():
+            if canonical in ("plant",):
+                continue
+            if alias.isascii():
+                if re.search(r'\b' + re.escape(alias) + r'\b', q):
+                    detected_crop = canonical
+                    break
+            elif alias in q:
+                detected_crop = canonical
+                break
+
+    if detected_crop:
+        for k, v in KNOWLEDGE_STORE.items():
+            if k.startswith(detected_crop):
+                disease_part = k[len(detected_crop):].replace("_", " ").strip()
+                tokens = [tok for tok in disease_part.split() if len(tok) > 3]
+                if tokens and any(tok in q for tok in tokens):
+                    return k, v, detected_crop
+        return None, None, detected_crop
 
     # 4. Freeform botanical plant extraction
     cand_plant = extract_plant_name_from_query(query)
@@ -532,31 +738,99 @@ def match_disease_or_crop_from_query(query):
     return None, None, None
 
 
+def _ensure_reply_language_via_gemini(reply_text, target_lang):
+    """If Gemini slipped into the wrong language/script, perform a strict translation pass."""
+    if not reply_text or _reply_matches_target_language(reply_text, target_lang):
+        return reply_text
+    if not (IS_VALID_GEMINI_KEY and _gemini_client is not None):
+        return reply_text
+
+    script_hints = {
+        "Hindi": "Hindi using ONLY Devanagari script (हिन्दी)",
+        "Bengali": "Bengali using ONLY Bengali script (বাংলা)",
+        "English": "English",
+    }
+    translate_prompt = (
+        f"Translate and rewrite the following agricultural response completely into {script_hints[target_lang]}. "
+        f"Preserve ALL technical accuracy, dosages, measurements, bullet formatting, and bold highlights. "
+        f"Do NOT include raw '#' markdown headings. Output ONLY the translated response:\n\n{reply_text}"
+    )
+    for target_model in GEMINI_MODELS_CASCADE:
+        try:
+            model_inst = _gemini_client.GenerativeModel(
+                model_name=target_model,
+                generation_config=FAST_GEN_CONFIG
+            )
+            resp = model_inst.generate_content(translate_prompt, request_options={"timeout": 12})
+            translated = _extract_gemini_reply(resp)
+            if translated and _reply_matches_target_language(translated, target_lang):
+                return translated
+        except Exception:
+            continue
+    return reply_text
+
+
 def generate_chat_response(user_message, scan_context=None, history=None, language="English"):
     """
-    Generates a conversational response grounded in Gemini (gemini-3.8-flash)
-    with seamless local plant science expert fallback.
+    Generates a conversational response grounded in Gemini
+    with seamless multilingual input detection and strict output language enforcement.
     """
     msg = (user_message or "").strip()
+    target_lang = normalize_language(language)
+    input_lang = detect_input_language(msg)
 
     # 1. Empty message
     if not msg:
         welcome_msgs = {
             "Hindi": "नमस्ते! मैं एग्रोबॉट (AgroBot) हूँ, आपका डिजिटल कृषि व पादप विशेषज्ञ। फसल बुवाई, सिंचाई, देखभाल या रोग उपचार के बारे में पूछें।",
             "Bengali": "নমস্কার! আমি এগ্রোবট (AgroBot), আপনার ডিজিটাল কৃষি সহকারী। ফসল রোপণ, পরিচর্যা বা রোগ সম্পর্কে জিজ্ঞাসা করুন।",
+            "English": "Hello! I am AgroIntelli AI (AgroBot), your precision plant scientist and crop advisor. Ask me anything about planting, cultivation, disease management, or watering!"
         }
         return {
-            "reply": welcome_msgs.get(language, "Hello! I am AgroIntelli AI (AgroBot), your precision plant scientist and crop advisor. Ask me anything about planting, cultivation, disease management, or watering!"),
+            "reply": welcome_msgs.get(target_lang, welcome_msgs["English"]),
             "grounded": True,
-            "model_used": "AgroIntelli Local Expert"
+            "model_used": "AgroIntelli Local Expert",
+            "detected_input_language": input_lang,
+            "language": target_lang,
         }
 
-    # 2. Gibberish / Meaningless text check
+    # 2. Gibberish / Meaningless text check (localized to target_lang!)
     if is_gibberish(msg) or not has_agronomic_intent(msg):
+        guard_msgs = {
+            "Hindi": (
+                "मैं आपके प्रश्न में कोई स्पष्ट कृषि, फसल या पौधे से जुड़ा विषय नहीं पहचान सका। 🌾\n\n"
+                "आपका डिजिटल कृषि वैज्ञानिक होने के नाते, मैं इन विषयों में मदद कर सकता हूँ:\n"
+                "• **बुवाई और खेती की गाइड** (जैसे: *'आलू कैसे लगाएं?'* या *'टमाटर कैसे उगाएं?'*)\n"
+                "• **रोग रोकथाम और देखभाल** (जैसे: *'पछेती झुलसा से कैसे बचें?'*)\n"
+                "• **रोग उपचार और स्प्रे** (जैसे: *'टमाटर के अगेती झुलसा का इलाज'*)\n"
+                "• **मौसम और सिंचाई सलाह**\n\n"
+                "कृपया बताएं कि आप किस फसल, खेती या लक्षण के बारे में जानकारी चाहते हैं?"
+            ),
+            "Bengali": (
+                "আপনার প্রশ্নে কোনো নির্দিষ্ট কৃষি, ফসল বা উদ্ভিদ-সম্পর্কিত বিষয় শনাক্ত করা যায়নি। 🌾\n\n"
+                "আপনার কৃষি বিজ্ঞানী হিসেবে আমি যে বিষয়গুলোতে সাহায্য করতে পারি:\n"
+                "• **রোপণ ও চাষের নির্দেশিকা** (যেমন: *'আলু কীভাবে চাষ করব?'* বা *'টমেটো কীভাবে লাগাব?'*)\n"
+                "• **রোগ প্রতিরোধ ও পরিচর্যা** (যেমন: *'নাবি ধসা রোগ কীভাবে প্রতিরোধ করব?'*)\n"
+                "• **রোগের চিকিৎসা ও স্প্রে** (যেমন: *'টমেটোর আগাম ধসা রোগের প্রতিকার'*)\n"
+                "• **আবহাওয়া ঝুঁকি ও সেচ সূচি**\n\n"
+                "অনুগ্রহ করে কোন ফসল, চাষ পদ্ধতি বা লক্ষণ সম্পর্কে জানতে চান তা উল্লেখ করুন।"
+            ),
+            "English": (
+                "I couldn't detect a specific agricultural, crop, or botanical topic in your question. 🌾\n\n"
+                "As your precision plant scientist, I can help you with:\n"
+                "• **Planting & Growing Guides** (e.g. *'How do I plant a potato?'* or *'How to grow tomatoes?'*)\n"
+                "• **Disease Prevention & Care** (e.g. *'How to prevent late blight?'*)\n"
+                "• **Targeted Pathology & Treatment** (e.g. *'Cure for Tomato Early Blight'*)\n"
+                "• **Weather Risk & Irrigation Schedule**\n\n"
+                "Could you please specify which crop, farming practice, or symptom you'd like advice on?"
+            ),
+        }
         return {
-            "reply": "I couldn't detect a specific agricultural, crop, or botanical topic in your question. 🌾\n\nAs your precision plant scientist, I can help you with:\n• **Planting & Growing Guides** (e.g. *'How do I plant a potato?'* or *'How to grow tomatoes?'*)\n• **Disease Prevention & Care** (e.g. *'How to prevent late blight?'*)\n• **Targeted Pathology & Treatment** (e.g. *'Cure for Tomato Early Blight'*)\n• **Weather Risk & Irrigation Schedule**\n\nCould you please specify which crop, farming practice, or symptom you'd like advice on?",
+            "reply": guard_msgs.get(target_lang, guard_msgs["English"]),
             "grounded": False,
-            "model_used": "AgroIntelli Guard"
+            "model_used": "AgroIntelli Guard",
+            "detected_input_language": input_lang,
+            "language": target_lang,
         }
 
     # 3. Telemetry and context
@@ -577,7 +851,8 @@ def generate_chat_response(user_message, scan_context=None, history=None, langua
 
     # User explicitly asking about the uploaded scan?
     user_asking_active_scan = any(w in msg.lower() for w in [
-        "this scan", "my scan", "this leaf", "my leaf", "my photo", "the diagnosis", "what disease is this"
+        "this scan", "my scan", "this leaf", "my leaf", "my photo", "the diagnosis", "what disease is this",
+        "यह पत्ती", "मेरा स्कैन", "मेरी फोटो", "इस पत्ते", "আমার পাতা", "এই পাতা", "আমার স্ক্যান", "আমার ছবি"
     ])
 
     # 4. Entity Extraction & Intent Classification
@@ -611,12 +886,31 @@ def generate_chat_response(user_message, scan_context=None, history=None, langua
     if IS_VALID_GEMINI_KEY and _gemini_client is not None:
         weather_desc = f"{weather.get('temp_c', '26')}°C, {weather.get('humidity_pct', '65')}% humidity, Rain: {weather.get('rain_1h_mm', '0')} mm/h"
 
+        lang_directives = {
+            "Hindi": (
+                "3. STRICT OUTPUT LANGUAGE — HINDI (हिन्दी): Write your ENTIRE response strictly in Hindi using Devanagari script (हिन्दी). "
+                "Even if the user asked in English, Hinglish, or Bengali, you MUST translate and write EVERY heading, bullet point, and sentence in natural Hindi. "
+                "Do NOT reply in English. (You may optionally keep essential chemical/scientific names in parentheses alongside Hindi, e.g., मैन्कोज़ेब (Mancozeb).)"
+            ),
+            "Bengali": (
+                "3. STRICT OUTPUT LANGUAGE — BENGALI (বাংলা): Write your ENTIRE response strictly in Bengali using Bengali script (বাংলা). "
+                "Even if the user asked in English, Banglish, or Hindi, you MUST translate and write EVERY heading, bullet point, and sentence in natural Bengali. "
+                "Do NOT reply in English. (You may optionally keep essential chemical/scientific names in parentheses alongside Bengali, e.g., ম্যানকোজেব (Mancozeb).)"
+            ),
+            "English": (
+                "3. STRICT OUTPUT LANGUAGE — ENGLISH: Write your ENTIRE response strictly in English, "
+                "even if the user's question was written or spoken in Hindi, Bengali, Hinglish, or Banglish."
+            ),
+        }
+
         prompt_parts = [
             f"{SYSTEM_PROMPT}\n",
             f"[USER QUERY CONTEXT]",
             f"- Identified Crop/Plant: {query_crop or 'General Botany'}",
             f"- Category: {'Planting/Growing' if is_planting else 'Disease Prevention' if is_prevention else 'Harvesting' if is_harvest else 'Pruning' if is_pruning else 'Pathology' if is_disease else 'General Farming'}",
             f"- Local Microclimate Weather: {weather_desc}",
+            f"- Auto-Detected Input Language: {input_lang} (User may write or speak in English, Hindi, or Bengali, including Hinglish/Banglish).",
+            f"- Required Output Language: {target_lang}",
         ]
 
         # ONLY inject previous scan telemetry if the user is actually asking about their scan
@@ -634,7 +928,7 @@ def generate_chat_response(user_message, scan_context=None, history=None, langua
             f"[STRICT INSTRUCTIONS]",
             f"1. Answer what the user specifically asked. If they asked how to plant/grow ANY plant (e.g. Strawberry, Mango, Potato, Tomato, etc.), give full botanical instructions: propagation/seed/crown preparation, soil requirements (composition & pH), planting depth, spacing, sunlight, watering needs, and time to harvest. DO NOT talk about disease or fungicides unless explicitly asked!",
             f"2. If they asked for disease prevention, provide prophylactic cultural, biological, and irrigation management.",
-            f"3. Target Language: {language}.",
+            lang_directives.get(target_lang, lang_directives["English"]),
             f"4. Do not use raw markdown heading markers (#). Use bold text and bullet points."
         ])
 
@@ -646,13 +940,16 @@ def generate_chat_response(user_message, scan_context=None, history=None, langua
                     model_name=target_model,
                     generation_config=FAST_GEN_CONFIG
                 )
-                response = model_inst.generate_content(full_prompt)
+                response = model_inst.generate_content(full_prompt, request_options={"timeout": 12})
                 reply_text = _extract_gemini_reply(response)
                 if reply_text:
+                    reply_text = _ensure_reply_language_via_gemini(reply_text, target_lang)
                     return {
                         "reply": reply_text,
                         "grounded": True,
-                        "model_used": f"Google {target_model}"
+                        "model_used": f"Google {target_model}",
+                        "detected_input_language": input_lang,
+                        "language": target_lang,
                     }
             except Exception as e:
                 print(f"ℹ️ Gemini Chat notice with {target_model} ({e}); trying next model...")
@@ -666,7 +963,7 @@ def generate_chat_response(user_message, scan_context=None, history=None, langua
         aff_pct=aff_pct,
         weather=weather,
         knowledge=active_knowledge,
-        language=language,
+        language=target_lang,
         confidence_pct=conf,
         is_weather=is_weather,
         is_journal=is_journal,
@@ -684,7 +981,9 @@ def generate_chat_response(user_message, scan_context=None, history=None, langua
     return {
         "reply": reply,
         "grounded": True,
-        "model_used": "AgroIntelli Plant Science Expert"
+        "model_used": "AgroIntelli Plant Science Expert",
+        "detected_input_language": input_lang,
+        "language": target_lang,
     }
 
 
@@ -712,15 +1011,36 @@ def _build_local_grounded_reply(
 
     # 1. Greetings
     if is_greeting(query):
-        return (
-            "Hello! I am **AgroIntelli AI (AgroBot)**, your precision plant scientist, botanist, and crop health consultant. 🌾\n\n"
-            "You can ask me about:\n"
-            "• **Planting & Cultivation Guides** (e.g. *'How do I plant a potato?'* or *'How to grow tomatoes?'*)\n"
-            "• **Disease Prevention Protocols** (e.g. *'How to prevent late blight?'*)\n"
-            "• **Targeted Pathology & Spray Protocols** (e.g. *'Treatment for citrus greening'*)\n"
-            "• **Microclimate Weather & Irrigation Management**\n\n"
-            "How can I assist your crop or garden today?"
-        )
+        greeting_replies = {
+            "Hindi": (
+                "नमस्ते! मैं **AgroIntelli AI (AgroBot)** हूँ, आपका सटीक पादप वैज्ञानिक और फसल स्वास्थ्य सलाहकार। 🌾\n\n"
+                "आप मुझसे पूछ सकते हैं:\n"
+                "• **बुवाई और खेती गाइड** (जैसे: *'आलू कैसे लगाएं?'* या *'टमाटर कैसे उगाएं?'*)\n"
+                "• **रोग रोकथाम प्रोटोकॉल** (जैसे: *'पछेती झुलसा से कैसे बचें?'*)\n"
+                "• **रोग उपचार और स्प्रे गाइड** (जैसे: *'सिट्रस ग्रीनिंग का इलाज'*)\n"
+                "• **मौसम और सिंचाई प्रबंधन**\n\n"
+                "आज मैं आपकी फसल या बगीचे की किस प्रकार मदद कर सकता हूँ?"
+            ),
+            "Bengali": (
+                "নমস্কার! আমি **AgroIntelli AI (AgroBot)**, আপনার ডিজিটাল উদ্ভিদ বিজ্ঞানী ও ফসল স্বাস্থ্য পরামর্শদাতা। 🌾\n\n"
+                "আপনি আমাকে জিজ্ঞাসা করতে পারেন:\n"
+                "• **রোপণ ও চাষের নির্দেশিকা** (যেমন: *'আলু কীভাবে লাগাব?'* বা *'টমেটো কীভাবে চাষ করব?'*)\n"
+                "• **রোগ প্রতিরোধ বিধি** (যেমন: *'নাবি ধসা রোগ কীভাবে প্রতিরোধ করব?'*)\n"
+                "• **রোগের চিকিৎসা ও স্প্রে নির্দেশিকা** (যেমন: *'সাইট্রাস গ্রিনিং রোগের প্রতিকার'*)\n"
+                "• **আবহাওয়া ও সেচ ব্যবস্থাপনা**\n\n"
+                "আজ আপনার ফসল বা বাগানের জন্য কীভাবে সাহায্য করতে পারি?"
+            ),
+            "English": (
+                "Hello! I am **AgroIntelli AI (AgroBot)**, your precision plant scientist, botanist, and crop health consultant. 🌾\n\n"
+                "You can ask me about:\n"
+                "• **Planting & Cultivation Guides** (e.g. *'How do I plant a potato?'* or *'How to grow tomatoes?'*)\n"
+                "• **Disease Prevention Protocols** (e.g. *'How to prevent late blight?'*)\n"
+                "• **Targeted Pathology & Spray Protocols** (e.g. *'Treatment for citrus greening'*)\n"
+                "• **Microclimate Weather & Irrigation Management**\n\n"
+                "How can I assist your crop or garden today?"
+            ),
+        }
+        return greeting_replies.get(normalize_language(language), greeting_replies["English"])
 
     # 2. Planting & Cultivation Guide (e.g. "how do i plant strawberry", "how to grow mango", "how do i plant a potato")
     if is_planting:
@@ -798,6 +1118,25 @@ def _build_local_grounded_reply(
 
     # 5. Weather & Temperature Inquiries
     if is_weather:
+        lang_norm = normalize_language(language)
+        if lang_norm == "Hindi":
+            risk_hi = "फफूंद बीजाणु अंकुरण और पत्ती झुलसा रोग का उच्च जोखिम" if hum_pct >= 72 else "मध्यम रोग दबाव; सामान्य पत्ती विकास के लिए अनुकूल स्थिति"
+            return (
+                f"**वर्तमान सूक्ष्म-जलवायु मौसम और कृषि जोखिम**\n\n"
+                f"• **तापमान**: **{temp_c}°C**\n"
+                f"• **सापेक्ष आर्द्रता**: **{hum_pct}%**\n"
+                f"• **वर्षा**: **{rain_mm} mm/h** ({condition})\n\n"
+                f"**रोग जोखिम आकलन**: {risk_hi}। जब आर्द्रता 70–75% से अधिक होती है, तो गीली पत्तियों पर फफूंद तेजी से फैलती है। कतारों में हवा का संचार बनाए रखें और सुबह जड़ों के पास ड्रिप सिंचाई करें।"
+            )
+        if lang_norm == "Bengali":
+            risk_bn = "ছত্রাকের সংক্রমণ ও পাতা ঝলসা রোগের উচ্চ ঝুঁকি" if hum_pct >= 72 else "মাঝারি রোগের চাপ; স্বাভাবিক গাছ বৃদ্ধির জন্য অনুকূল"
+            return (
+                f"**বর্তমান আবহাওয়া ও কৃষি ঝুঁকি মূল্যায়ন**\n\n"
+                f"• **তাপমাত্রা**: **{temp_c}°C**\n"
+                f"• **আপেক্ষিক আর্দ্রতা**: **{hum_pct}%**\n"
+                f"• **বৃষ্টিপাত**: **{rain_mm} mm/h** ({condition})\n\n"
+                f"**রোগের ঝুঁকি**: {risk_bn}। আর্দ্রতা ৭০–৭৫% এর বেশি হলে ভেজা পাতায় ছত্রাক দ্রুত ছড়ায়। সারির মধ্যে বাতাস চলাচল ঠিক রাখুন এবং সকালে গাছের গোড়ায় ড্রিপ সেচ দিন।"
+            )
         disease_risk = "Elevated risk for fungal spore germination and foliar blights" if hum_pct >= 72 else "Moderate disease pressure; favorable for standard foliage development"
         return (
             f"### ⛅ Current Microclimate Weather & Agronomic Risk\n\n"
@@ -875,11 +1214,30 @@ def _build_local_grounded_reply(
         )
 
     # 10. General Fallback
-    return (
-        "Hello! As your precision agricultural scientist and botanist, I am here to help you grow healthy crops.\n\n"
-        "Feel free to ask:\n"
-        "• How to plant, sow, or grow any crop (e.g. Potato, Tomato, Corn)\n"
-        "• Disease prevention protocols and biological care\n"
-        "• Weather and microclimate risk\n"
-        "• Diagnosis for any suspect leaf photo"
-    )
+    fallback_replies = {
+        "Hindi": (
+            "नमस्ते! आपका कृषि वैज्ञानिक और वनस्पति विशेषज्ञ होने के नाते मैं स्वस्थ फसल उगाने में आपकी सहायता के लिए तैयार हूँ।\n\n"
+            "आप मुझसे पूछ सकते हैं:\n"
+            "• किसी भी फसल (जैसे आलू, टमाटर, मक्का) को बोने और उगाने का तरीका\n"
+            "• रोग रोकथाम के उपाय और जैविक देखभाल\n"
+            "• मौसम और सूक्ष्म-जलवायु जोखिम\n"
+            "• अपलोड की गई पत्ती के फोटो का निदान"
+        ),
+        "Bengali": (
+            "নমস্কার! আপনার কৃষি বিজ্ঞানী ও উদ্ভিদ বিশেষজ্ঞ হিসেবে সুস্থ ফসল উৎপাদনে আপনাকে সাহায্য করতে আমি প্রস্তুত।\n\n"
+            "আপনি জিজ্ঞাসা করতে পারেন:\n"
+            "• যেকোনো ফসল (যেমন আলু, টমেটো, ভুট্টা) রোপণ ও চাষের পদ্ধতি\n"
+            "• রোগ প্রতিরোধের নিয়ম ও জৈব পরিচর্যা\n"
+            "• আবহাওয়া ও ফসলের ঝুঁকি\n"
+            "• আপলোড করা পাতার ছবির রোগ নির্ণয়"
+        ),
+        "English": (
+            "Hello! As your precision agricultural scientist and botanist, I am here to help you grow healthy crops.\n\n"
+            "Feel free to ask:\n"
+            "• How to plant, sow, or grow any crop (e.g. Potato, Tomato, Corn)\n"
+            "• Disease prevention protocols and biological care\n"
+            "• Weather and microclimate risk\n"
+            "• Diagnosis for any suspect leaf photo"
+        ),
+    }
+    return fallback_replies.get(normalize_language(language), fallback_replies["English"])
