@@ -30,6 +30,11 @@
       day5: null,
       day10: null
     },
+    timelineFileUrls: {           // ObjectURLs for timeline previews (revoked on replace)
+      day1: null,
+      day5: null,
+      day10: null
+    },
     timelineDays: {               // User configurable days
       day1: 1,
       day5: 5,
@@ -291,7 +296,7 @@
 
       card.innerHTML = `
         <div class="plant-card-media">
-          <img src="${cropImgSrc}" alt="${escapeHtml(crop.name)}" class="plant-card-img" onerror="this.onerror=null;this.parentElement.innerHTML='<span class=\\'plant-card-icon-fallback\\'>${fallbackIcon}</span>';" />
+          <img src="${cropImgSrc}" alt="${escapeHtml(crop.name)}" class="plant-card-img" loading="lazy" decoding="async" onerror="this.onerror=null;this.parentElement.innerHTML='<span class=\\'plant-card-icon-fallback\\'>${fallbackIcon}</span>';" />
           <span class="plant-card-emoji-pill">${fallbackIcon}</span>
         </div>
         <div class="plant-card-content">
@@ -891,6 +896,104 @@
     if (dom.panelTimelineScan) dom.panelTimelineScan.style.display = (mode === 'timeline') ? 'block' : 'none';
   }
 
+  function revokeObjectUrlSafe(url) {
+    if (url && typeof url === 'string' && url.startsWith('blob:')) {
+      try { URL.revokeObjectURL(url); } catch (e) {}
+    }
+  }
+
+  async function compressImageForMobile(file, maxDim = 960, quality = 0.85) {
+    if (!file) return file;
+    const isMobile = /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent || '');
+    const maxUntouchedBytes = isMobile ? 350 * 1024 : 3 * 1024 * 1024;
+    if (file.size > 0 && file.size <= maxUntouchedBytes && /image\/(jpeg|jpg|webp|png)/i.test(file.type || '')) {
+      return file;
+    }
+
+    const baseName = (file.name || 'leaf_photo').replace(/\.[^.]+$/, '') + '.jpg';
+
+    // Prefer createImageBitmap with resizeWidth so mobile Chrome downsamples during decode
+    // without allocating a huge full-resolution camera bitmap in RAM.
+    if (typeof createImageBitmap === 'function') {
+      let bitmap = null;
+      try {
+        try {
+          bitmap = await createImageBitmap(file, { resizeWidth: maxDim, resizeQuality: 'medium' });
+        } catch (optErr) {
+          bitmap = await createImageBitmap(file);
+        }
+        let w = bitmap.width;
+        let h = bitmap.height;
+        const scale = Math.min(1, maxDim / Math.max(w, h));
+        w = Math.max(1, Math.round(w * scale));
+        h = Math.max(1, Math.round(h * scale));
+
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d', { alpha: false });
+        if (ctx) {
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(0, 0, w, h);
+          ctx.drawImage(bitmap, 0, 0, w, h);
+        }
+        try { bitmap.close(); } catch (e) {}
+        bitmap = null;
+
+        const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', quality));
+        canvas.width = 0;
+        canvas.height = 0;
+        if (blob && blob.size > 0) {
+          return new File([blob], baseName, { type: 'image/jpeg', lastModified: Date.now() });
+        }
+      } catch (err) {
+        if (bitmap) {
+          try { bitmap.close(); } catch (e) {}
+        }
+      }
+    }
+
+    // Fallback via HTMLImageElement + temporary ObjectURL
+    return await new Promise((resolve) => {
+      const tempUrl = URL.createObjectURL(file);
+      const img = new Image();
+      img.onload = () => {
+        try {
+          const scale = Math.min(1, maxDim / Math.max(img.naturalWidth || maxDim, img.naturalHeight || maxDim));
+          const w = Math.max(1, Math.round((img.naturalWidth || maxDim) * scale));
+          const h = Math.max(1, Math.round((img.naturalHeight || maxDim) * scale));
+          const canvas = document.createElement('canvas');
+          canvas.width = w;
+          canvas.height = h;
+          const ctx = canvas.getContext('2d', { alpha: false });
+          if (ctx) {
+            ctx.fillStyle = '#ffffff';
+            ctx.fillRect(0, 0, w, h);
+            ctx.drawImage(img, 0, 0, w, h);
+          }
+          revokeObjectUrlSafe(tempUrl);
+          canvas.toBlob((blob) => {
+            canvas.width = 0;
+            canvas.height = 0;
+            if (blob && blob.size > 0) {
+              resolve(new File([blob], baseName, { type: 'image/jpeg', lastModified: Date.now() }));
+            } else {
+              resolve(file);
+            }
+          }, 'image/jpeg', quality);
+        } catch (e) {
+          revokeObjectUrlSafe(tempUrl);
+          resolve(file);
+        }
+      };
+      img.onerror = () => {
+        revokeObjectUrlSafe(tempUrl);
+        resolve(file);
+      };
+      img.src = tempUrl;
+    });
+  }
+
   // --- Single Scan Handlers ---
   function initSingleScanHandlers() {
     if (!dom.singleDropZone) return;
@@ -914,19 +1017,25 @@
 
     if (dom.singleFileInput) {
       dom.singleFileInput.addEventListener('change', () => {
-        if (dom.singleFileInput.files[0]) handleSingleFileSelected(dom.singleFileInput.files[0]);
+        const picked = dom.singleFileInput.files && dom.singleFileInput.files[0];
+        dom.singleFileInput.value = '';
+        if (picked) handleSingleFileSelected(picked);
       });
     }
     if (dom.singleCameraInput) {
       dom.singleCameraInput.addEventListener('change', () => {
-        if (dom.singleCameraInput.files[0]) handleSingleFileSelected(dom.singleCameraInput.files[0]);
+        const picked = dom.singleCameraInput.files && dom.singleCameraInput.files[0];
+        dom.singleCameraInput.value = '';
+        if (picked) handleSingleFileSelected(picked);
       });
     }
 
     if (dom.singleRemoveImgBtn) {
       dom.singleRemoveImgBtn.addEventListener('click', () => {
+        revokeObjectUrlSafe(state.singleScanFileUrl);
         state.singleScanFile = null;
         state.singleScanFileUrl = null;
+        if (dom.singlePreviewImg) dom.singlePreviewImg.removeAttribute('src');
         if (dom.singleFileInput) dom.singleFileInput.value = '';
         if (dom.singleCameraInput) dom.singleCameraInput.value = '';
         if (dom.singlePreviewBox) dom.singlePreviewBox.style.display = 'none';
@@ -940,16 +1049,21 @@
     }
   }
 
-  function handleSingleFileSelected(file) {
-    if (!file || !file.type.startsWith('image/')) {
+  async function handleSingleFileSelected(file) {
+    if (!file || (file.type && !file.type.startsWith('image/') && !/\.(jpe?g|png|webp|heic|heif|bmp)$/i.test(file.name || ''))) {
       showToast('Please upload a valid image file (JPG or PNG).');
       return;
     }
 
-    state.singleScanFile = file;
-    state.singleScanFileUrl = URL.createObjectURL(file);
+    const optimizedFile = await compressImageForMobile(file, 960, 0.85);
+    revokeObjectUrlSafe(state.singleScanFileUrl);
+    state.singleScanFile = optimizedFile;
+    state.singleScanFileUrl = URL.createObjectURL(optimizedFile);
 
-    if (dom.singlePreviewImg) dom.singlePreviewImg.src = state.singleScanFileUrl;
+    if (dom.singlePreviewImg) {
+      dom.singlePreviewImg.decoding = 'async';
+      dom.singlePreviewImg.src = state.singleScanFileUrl;
+    }
     if (dom.singlePreviewBox) dom.singlePreviewBox.style.display = 'flex';
     if (dom.singleDropZone) dom.singleDropZone.style.display = 'none';
     if (dom.btnRunSingleScan) dom.btnRunSingleScan.disabled = false;
@@ -1248,19 +1362,23 @@
       const drop = document.getElementById(`slot-${slot}-drop`);
 
       if (input) {
-        input.addEventListener('change', () => {
-          if (input.files && input.files[0]) {
-            state.timelineFiles[slot] = input.files[0];
-            const reader = new FileReader();
-            reader.onload = (e) => {
-              if (preview) {
-                preview.src = e.target.result;
-                preview.style.display = 'block';
-              }
-              if (drop) drop.classList.add('has-file');
-              checkTimelineReady();
-            };
-            reader.readAsDataURL(input.files[0]);
+        input.addEventListener('change', async () => {
+          const picked = input.files && input.files[0];
+          input.value = '';
+          if (picked) {
+            const optimized = await compressImageForMobile(picked, 960, 0.85);
+            state.timelineFiles[slot] = optimized;
+            if (!state.timelineFileUrls) state.timelineFileUrls = { day1: null, day5: null, day10: null };
+            revokeObjectUrlSafe(state.timelineFileUrls[slot]);
+            const previewUrl = URL.createObjectURL(optimized);
+            state.timelineFileUrls[slot] = previewUrl;
+            if (preview) {
+              preview.decoding = 'async';
+              preview.src = previewUrl;
+              preview.style.display = 'block';
+            }
+            if (drop) drop.classList.add('has-file');
+            checkTimelineReady();
           }
         });
       }
@@ -1709,8 +1827,8 @@
 
       const record = state.activeCheckinRecord;
       const recordId = record && (record.record_id || record._id || record.id);
-      const image = form.querySelector('.checkin-image').files[0];
-      if (!recordId || !image) {
+      const rawImage = form.querySelector('.checkin-image').files[0];
+      if (!recordId || !rawImage) {
         showToast('Select a leaf photo before adding a follow-up scan.');
         return;
       }
@@ -1720,6 +1838,7 @@
       submitButton.textContent = 'Analyzing follow-up...';
       result.hidden = true;
 
+      const image = await compressImageForMobile(rawImage, 960, 0.85);
       const lockedCrop = (document.getElementById('checkin-crop-hidden')?.value) || getPlantFromRecord(record);
 
       const formData = new FormData();
