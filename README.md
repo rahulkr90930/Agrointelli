@@ -6,7 +6,7 @@
 [![Top-3 Accuracy](https://img.shields.io/badge/Top--3%20Accuracy-99.69%25-059669)](https://github.com/rahulkr90930/Agrointelli)
 [![MongoDB Atlas](https://img.shields.io/badge/Database-MongoDB%20Atlas-47A248?logo=mongodb&logoColor=white)](https://www.mongodb.com/atlas)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-
+**The latest version is in V2 branch**
 **AgroIntelli** is an end-to-end precision agriculture platform designed to bridge the gap between laboratory diagnostic benchmarks and unpredictable outdoor field conditions. By combining **deep visual feature representations** with **live 4D microclimate telemetry**, AgroIntelli delivers early pathogen diagnosis, Explainable AI (Grad-CAM) lesion quantification, multi-day disease trajectory modeling, and multilingual conversational agronomy for smallholder farmers and agricultural enterprises.
 
 ---
